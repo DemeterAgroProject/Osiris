@@ -2,7 +2,7 @@
 	import { onMount } from 'svelte';
 	import { afterNavigate, goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import { Archive, CalendarDays, ChevronRight, CircleAlert, Home, Inbox, MessageSquare, Tractor, Briefcase, Package } from 'lucide-svelte';
+	import { Archive, CalendarDays, ChevronRight, CircleAlert, Clock, Home, Inbox, MessageSquare, Search, SearchX, Tractor, Briefcase, Package, X } from 'lucide-svelte';
 	import SiteFooter from '$lib/components/SiteFooter.svelte';
 	import Header from '$lib/components/Header.svelte';
 	import BottomNav from '$lib/components/BottomNav.svelte';
@@ -11,7 +11,7 @@
 	import AppTabsPanel from '$lib/components/ui/AppTabsPanel.svelte';
 	import { supabase } from '$lib/supabase';
 	import { m } from '$lib/paraglide/messages';
-	import { formatBRL, formatDate } from '$lib/i18n';
+	import { formatBRL, formatDate, intlLocale } from '$lib/i18n';
 	import { bookingStatusLabel as bookingStatusText } from '$lib/notifications';
 
 	function formatCurrency(value) {
@@ -24,6 +24,54 @@
 		const [year, month, day] = String(dateString).split('T')[0].split('-');
 		if (!year || !month || !day) return dateString;
 		return formatDate(`${year}-${month}-${day}T00:00:00`);
+	}
+
+	// "Atualizada hoje às 14:32" / "Atualizada em 28/11/2026 às 09:10": separa negociações do mesmo dia
+	function timestampLabel(value, todayMessage, dateMessage) {
+		const when = value ? new Date(value) : null;
+		if (!when || Number.isNaN(when.getTime())) return '';
+		const hora = when.toLocaleTimeString(intlLocale(), { hour: '2-digit', minute: '2-digit' });
+		if (when.toDateString() === new Date().toDateString()) return todayMessage({ hora });
+		return dateMessage({ data: formatDate(when), hora });
+	}
+
+	function negotiationTimeLabel(row) {
+		return timestampLabel(row.updated_at ?? row.created_at, m.negociacao_atualizada_hoje, m.negociacao_atualizada_em);
+	}
+
+	function bookingTimeLabel(booking) {
+		return timestampLabel(booking.created_at, m.negociacao_operacao_criada_hoje, m.negociacao_operacao_criada_em);
+	}
+
+	// texto sem acento e em minúsculas, para a busca ignorar "Máquina" x "maquina"
+	function normalizeText(value) {
+		return String(value ?? '')
+			.normalize('NFD')
+			.replace(/[̀-ͯ]/g, '')
+			.toLowerCase()
+			.trim();
+	}
+
+	// dia local (aaaa-mm-dd) de um timestamp, para comparar com o filtro de data
+	function localDay(value) {
+		if (!value) return '';
+		const date = new Date(value);
+		if (Number.isNaN(date.getTime())) return '';
+		const pad = (n) => String(n).padStart(2, '0');
+		return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+	}
+
+	function dbDay(value) {
+		return value ? String(value).split('T')[0] : '';
+	}
+
+	// a data bate se for o dia da última movimentação ou cair dentro do período combinado
+	function matchesDate(day, timestamps, start, end) {
+		if (!day) return true;
+		if (timestamps.some((value) => localDay(value) === day)) return true;
+		const from = dbDay(start);
+		const to = dbDay(end) || from;
+		return Boolean(from) && from <= day && day <= to;
 	}
 
 	function negotiationStatusLabel(status) {
@@ -196,39 +244,74 @@
 	];
 
 	let activeTab = $state('propostas');
+	let searchText = $state('');
+	let searchDate = $state('');
+
+	const searchTerm = $derived(normalizeText(searchText));
+	const isFiltering = $derived(Boolean(searchTerm || searchDate));
+
+	// busca pelo nome do anúncio (máquina, produto, serviço) e pelo nome de quem negocia
+	function matchesText(row) {
+		if (!searchTerm) return true;
+		const haystack = [resolveListingTitle(row), row.client?.display_name, row.provider?.display_name]
+			.map(normalizeText)
+			.join(' ');
+		return searchTerm.split(/\s+/).every((word) => haystack.includes(word));
+	}
+
+	const visibleNegotiations = $derived(
+		negotiations.filter(
+			(n) =>
+				matchesText(n) &&
+				matchesDate(searchDate, [n.updated_at, n.created_at], n.proposed_start_date, n.proposed_end_date)
+		)
+	);
+	const visibleBookings = $derived(
+		bookings.filter(
+			(b) => matchesText(b) && matchesDate(searchDate, [b.created_at], b.start_date, b.end_date)
+		)
+	);
 
 	const openNegotiations = $derived(
-		negotiations.filter((n) => isNegotiationOpen(n.status))
+		visibleNegotiations.filter((n) => isNegotiationOpen(n.status))
 	);
 	const closedNegotiations = $derived(
-		negotiations.filter((n) => ['aceita', 'recusada', 'cancelado'].includes(n.status))
+		visibleNegotiations.filter((n) => ['aceita', 'recusada', 'cancelado'].includes(n.status))
 	);
 	const activeBookings = $derived(
-		bookings.filter((b) => !['finalizada', 'cancelado', 'bloqueado_prestador'].includes(b.status))
+		visibleBookings.filter((b) => !['finalizada', 'cancelado', 'bloqueado_prestador'].includes(b.status))
 	);
 	const closedBookings = $derived(
-		bookings.filter((b) => ['finalizada', 'cancelado', 'bloqueado_prestador'].includes(b.status))
+		visibleBookings.filter((b) => ['finalizada', 'cancelado', 'bloqueado_prestador'].includes(b.status))
 	);
 
-	// resumo do topo (computador)
+	function clearSearch() {
+		searchText = '';
+		searchDate = '';
+	}
+
+	// resumo do topo (computador): sempre os totais, sem o filtro da busca
+	const isBookingClosed = (b) => ['finalizada', 'cancelado', 'bloqueado_prestador'].includes(b.status);
 	const dealStats = $derived([
 		{
 			label: m.negociacao_resumo_propostas(),
-			value: openNegotiations.length,
+			value: negotiations.filter((n) => isNegotiationOpen(n.status)).length,
 			hint: m.negociacao_resumo_propostas_dica(),
 			icon: MessageSquare,
 			tone: 'preset-tonal-warning'
 		},
 		{
 			label: m.negociacao_resumo_operacoes(),
-			value: activeBookings.length,
+			value: bookings.filter((b) => !isBookingClosed(b)).length,
 			hint: m.negociacao_resumo_operacoes_dica(),
 			icon: Tractor,
 			tone: 'preset-tonal-primary'
 		},
 		{
 			label: m.negociacao_resumo_encerradas(),
-			value: closedNegotiations.length + closedBookings.length,
+			value:
+				negotiations.filter((n) => ['aceita', 'recusada', 'cancelado'].includes(n.status)).length +
+				bookings.filter(isBookingClosed).length,
 			hint: m.negociacao_resumo_encerradas_dica(),
 			icon: Archive,
 			tone: 'preset-tonal-surface'
@@ -352,6 +435,12 @@
 			</span>
 			<p class="line-clamp-2 preset-typo-card-title lg:text-lg">{card.title}</p>
 			<p class="truncate text-sm text-surface-800-200">{card.subtitle}</p>
+			{#if card.when}
+				<p class="mt-0.5 flex items-center gap-1 text-xs text-surface-800-200">
+					<Clock class="h-3.5 w-3.5 shrink-0" />
+					<span class="truncate">{card.when}</span>
+				</p>
+			{/if}
 			{#if card.price || card.dates}
 				<div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 lg:hidden">
 					{#if card.price}
@@ -390,9 +479,9 @@
 	</a>
 {/snippet}
 
-{#snippet emptyCard(title, hint)}
+{#snippet emptyCard(title, hint, Icon = Inbox)}
 	<div class="flex flex-col items-center rounded-container border border-dashed border-surface-300-700 bg-surface-50-950 px-4 py-10 text-center">
-		<Inbox class="h-9 w-9 text-surface-700-300" />
+		<Icon class="h-9 w-9 text-surface-700-300" />
 		<p class="mt-2 text-base font-semibold text-surface-950-50">{title}</p>
 		{#if hint}
 			<p class="mt-1 text-sm text-surface-800-200">{hint}</p>
@@ -440,6 +529,32 @@
 			</div>
 		{/if}
 
+		<!-- busca: nome do anúncio ou de quem negocia, e data (dia da movimentação ou dentro do período) -->
+		<div class="mt-4 flex flex-col gap-2 sm:flex-row" role="search" aria-label={m.negociacao_busca_label()}>
+			<label class="relative flex-1">
+				<span class="sr-only">{m.negociacao_busca_label()}</span>
+				<Search class="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-surface-700-300" />
+				<input
+					type="search"
+					class="input w-full pl-9"
+					placeholder={m.negociacao_busca_placeholder()}
+					bind:value={searchText}
+					autocomplete="off"
+				/>
+			</label>
+			<div class="flex gap-2">
+				<label class="flex-1 sm:w-48 sm:flex-none">
+					<span class="sr-only">{m.negociacao_busca_data()}</span>
+					<input type="date" class="input w-full" title={m.negociacao_busca_data()} bind:value={searchDate} />
+				</label>
+				{#if isFiltering}
+					<button type="button" class="btn-icon preset-tonal shrink-0" onclick={clearSearch} aria-label={m.negociacao_busca_limpar()} title={m.negociacao_busca_limpar()}>
+						<X size={18} />
+					</button>
+				{/if}
+			</div>
+		</div>
+
 		<AppTabs bind:value={activeTab} items={negotiationTabs} label={m.negociacao_negociacoes()} class="mt-4">
 			{#if loading}
 				<div class="mt-5">
@@ -467,11 +582,16 @@
 										dates: row.proposed_start_date
 											? `${formatDbDate(row.proposed_start_date)} — ${formatDbDate(row.proposed_end_date)}`
 											: '',
+										when: negotiationTimeLabel(row),
 										statusLabel: negotiationStatusLabel(row.status),
 										tone: negotiationStatusTone(row.status)
 									})}
 								{:else}
-									{@render emptyCard(m.negociacao_vazio_propostas(), m.negociacao_vazio_propostas_dica())}
+									{#if isFiltering}
+										{@render emptyCard(m.negociacao_busca_sem_resultado(), m.negociacao_busca_sem_resultado_dica(), SearchX)}
+									{:else}
+										{@render emptyCard(m.negociacao_vazio_propostas(), m.negociacao_vazio_propostas_dica())}
+									{/if}
 								{/each}
 							</div>
 						</div>
@@ -487,6 +607,7 @@
 											icon: MessageSquare,
 											title: resolveListingTitle(row),
 											subtitle: resolveCounterpartyName(row),
+											when: negotiationTimeLabel(row),
 											statusLabel: negotiationStatusLabel(row.status),
 											tone: negotiationStatusTone(row.status),
 											muted: true
@@ -511,11 +632,16 @@
 										subtitle: resolveBookingCounterparty(booking),
 										price: formatCurrency(booking.total_price),
 										dates: `${formatDbDate(booking.start_date)} — ${formatDbDate(booking.end_date)}`,
+										when: bookingTimeLabel(booking),
 										statusLabel: bookingStatusLabel(booking.status),
 										tone: bookingStatusTone(booking.status)
 									})}
 								{:else}
-									{@render emptyCard(m.negociacao_vazio_operacoes(), m.negociacao_vazio_operacoes_dica())}
+									{#if isFiltering}
+										{@render emptyCard(m.negociacao_busca_sem_resultado(), m.negociacao_busca_sem_resultado_dica(), SearchX)}
+									{:else}
+										{@render emptyCard(m.negociacao_vazio_operacoes(), m.negociacao_vazio_operacoes_dica())}
+									{/if}
 								{/each}
 							</div>
 						</div>
@@ -532,6 +658,7 @@
 											title: resolveListingTitle(booking),
 											subtitle: resolveBookingCounterparty(booking),
 											dates: `${formatDbDate(booking.start_date)} — ${formatDbDate(booking.end_date)}`,
+											when: bookingTimeLabel(booking),
 											statusLabel: bookingStatusLabel(booking.status),
 											tone: bookingStatusTone(booking.status),
 											muted: true
